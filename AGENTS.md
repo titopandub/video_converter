@@ -1,41 +1,101 @@
 # AGENTS.md — Video Converter
 
+Windows-first x265 (HEVC) archiving toolset: three CLIs over ffmpeg/ffprobe,
+sharing two small modules. Python standard library only.
+
 ## Verified commands
+
 ```powershell
-python convert.py                    # batch scan of D:\East\Temporary
-python convert.py --no-gpu           # force CPU (libx265, CRF 35)
-python convert.py --keep-original    # rename original to *.original instead of overwriting
-python convert.py video.mkv          # single file
-python convert.py dir_path           # batch on specific directory
-python convert.py --cq 28 --crf 30   # adjust quality
-python diagnostic.py orig.mkv conv.mkv
-python probe.py file.mkv
+# Safe inspection first (never writes anything)
+python convert.py --dry-run              # list candidates under D:\East\Temporary
+python convert.py --dry-run D:\Videos    # ...or another directory
+python convert.py --help
+python diagnostic.py original.mkv converted.mkv --crf 35
+python probe.py file.mkv --crf 35
+
+# Tests (no ffmpeg needed, uses repo-local .tmp-tests/)
+python -m unittest discover -s tests -v
+
+# Actual conversion (destructive unless --keep-original)
+python convert.py                         # batch, in-place, resumable
+python convert.py --no-gpu                # force libx265 (CRF 35)
+python convert.py --keep-original         # keep source as <name>.original
+python convert.py video.mkv               # single file
+python convert.py D:\Videos               # batch on another directory
+python convert.py --cq 28 --crf 30        # quality overrides
+python convert.py --clean-temps           # delete stale *.x265_tmp* files
 ```
+
+Verified 2026-11-14 with Python 3.15.0, ffmpeg 8.0.1, GTX 1080 Ti (NVENC),
+D:\East\Temporary (43 files: 30 already logged, 13 already x265).
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `convert.py` | Transcoding CLI: scan, build ffmpeg command, convert, resume log, temp cleanup. |
+| `diagnostic.py` | Compare original vs converted stats; suggests a CRF correction. |
+| `probe.py` | Inspect a stream and print a matching libx265 command. |
+| `settings.py` | `Config` dataclass + `DEFAULT_CONFIG`; all project defaults live here. |
+| `media.py` | Shared ffmpeg/ffprobe discovery, JSON probing, NVENC detection. |
+| `tests/` | Stdlib `unittest` suite for the pure logic. |
+| `converted.log` | Resume log; generated at runtime, gitignored and untracked. |
+
+## Invariants
+
+- **In-place and destructive by default.** `convert.py` replaces the source with
+  the HEVC result unless `--keep-original` is passed (which renames the source
+  to `<name>.original`). There is no undo. Always `--dry-run` first.
+- **Resume log:** absolute, case-normalized paths appended only after a
+  successful replace. The default path is `converted.log` **next to the
+  scripts**, not the current working directory; override with `--log`.
+  Re-runs skip logged files even if their extension still looks convertible.
+- **Temp files:** conversions write `<stem>.x265_tmp<suffix>` in the same
+  directory (so the final step is a rename), and remove it on failure or
+  interrupt. `--clean-temps` only deletes files matching `*.x265_tmp*`.
+- **GPU selection:** `--no-gpu` forces CPU; otherwise NVENC is used only when
+  `nvidia-smi` succeeds *and* the ffmpeg build advertises `hevc_nvenc`.
+  Otherwise it falls back to libx265 with a printed reason. Both paths pass
+  the same color metadata flags; the GPU path uses `scale_cuda` for pixel
+  format conversion instead of `-pix_fmt`.
+- **Exit codes:** `0` success/no work, `1` conversion or probe failures,
+  `2` bad usage/missing target/missing ffmpeg, `130` interrupted.
+- **`--dry-run` writes nothing**, including the resume log.
 
 ## Gotchas
 
-### diagnostic.py CRF suggestion is wrong
-`diagnostic.py` hardcodes a base CRF of **27** in its overshoot suggestion logic (line 74), but the actual default is **CRF 35**. Never trust its suggested CRF value directly — it will recommend CRF values far too low for this project's config.
-
-### probe.py has wrong usage string internally
-`probe.py`'s docstring/help text references `probe_x265.py` — ignore that, the real filename is `probe.py`.
-
-### converted.log is gitignored but committed
-`.gitignore` lists `converted.log`, but the file is already tracked. New entries will be written to it but `git status` will show it as modified. Don't try to `git add` it without understanding this.
-
-### In-place replacement (destructive by default)
-`convert.py` **overwrites the original** with the x265 version unless `--keep-original` is passed. There's no undo.
-
-### Temp file pattern
-During conversion, files are written as `*.x265_tmp*` (e.g., `video.x265_tmp.mkv`). These are cleaned up on success/failure/interrupt. The `.gitignore` pattern `*.x265_tmp*` catches these.
+- **Never run a real batch against `D:\East\Temporary` while developing.** Use
+  `--dry-run`, or copy a sample to a scratch directory.
+- `diagnostic.py`'s CRF suggestion is a heuristic: it assumes +6 CRF halves
+  x265 bitrate and scales from `--crf` (default 35). It is a starting point,
+  not a precise target; the old hardcoded CRF 27 guess is gone.
+- `probe.py` prints a single-line command (no shell continuation) derived from
+  the source stream. Its old `probe_x265.py` usage string is fixed. It decodes
+  H.264 and HEVC levels on their different scales and only passes `-level:v`
+  when the source is HEVC; copying an H.264 level into libx265 is invalid.
+- `-level:v 5.1` is requested, but libx265 may write a lower level for small
+  or low-bitrate content; that is x265 behaviour, not a bug.
+- `--keep-original` backups (`*.original`) are not gitignored. Convert files
+  outside the repo, or clean up backups yourself.
+- `converted.log` is **ignored and untracked**; `git status` stays clean even
+  after conversions. Do not add it to git.
+- The GPU path needs an ffmpeg build with NVENC; a driver alone is not enough.
+  `hevc_nvenc` absence is detected and handled by falling back to CPU.
 
 ## Environment
-- **No pip dependencies** — Python 3 stdlib only
-- ffmpeg/ffprobe must be on PATH or present as `ffmpeg.exe` / `ffprobe.exe` in the repo root
-- GPU path requires NVIDIA drivers + NVENC (auto-detected via `nvidia-smi`)
-- **No tests, no linter, no type checker, no CI** — don't try to run any
+
+- Python 3 standard library only — no pip dependencies.
+- ffmpeg and ffprobe must be on `PATH`, or sit next to the scripts as
+  `ffmpeg.exe` / `ffprobe.exe`.
+- NVIDIA drivers + NVENC are optional; auto-detected per run.
+- No linter, type checker, or CI. Run the unit tests instead.
+- In the DSH sandbox, the system TEMP directory is not writable; the tests use
+  `.tmp-tests/` inside the repo for that reason.
 
 ## Routing
-- For converting files: edit `convert.py` (config block at top, or CLI args)
-- For comparing results: `diagnostic.py`
-- For reverse-engineering x265 params: `probe.py`
+
+- Changing defaults (quality, presets, root, color, log path): `settings.py`.
+- Changing scan/convert/CLI behaviour: `convert.py`.
+- Changing the comparison report or CRF heuristic: `diagnostic.py`.
+- Changing the generated ffmpeg command or stream report: `probe.py`.
+- Shared executable/probe plumbing: `media.py`, covered by `tests/test_media.py`.

@@ -1,79 +1,186 @@
 #!/usr/bin/env python3
-"""
-Compare original vs converted file stats
-Usage: python analyze.py original.mkv converted.mkv
+"""Compare original vs converted video stats and suggest a CRF correction.
+
+Usage:
+  python diagnostic.py original.mkv converted.mkv
+  python diagnostic.py original.mkv converted.mkv --crf 35
 """
 
-import subprocess
-import json
+from __future__ import annotations
+
+import argparse
+import math
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Dict, Optional, Sequence
 
-def probe(ffprobe: str, path: Path) -> dict:
-    result = subprocess.run([
-        ffprobe, "-v", "quiet",
-        "-print_format", "json",
-        "-show_streams", "-show_format",
-        str(path)
-    ], capture_output=True, text=True)
-    return json.loads(result.stdout)
+from media import ProbeError, ToolError, find_ffprobe, probe_media, video_stream
+from settings import DEFAULT_CONFIG
 
-def extract(data: dict) -> dict:
-    video  = next(s for s in data["streams"] if s["codec_type"] == "video")
-    fmt    = data["format"]
-    size   = int(fmt.get("size", 0))
-    duration = float(fmt.get("duration", 1))
-    bitrate  = int(fmt.get("bit_rate", 0))
-    vbitrate = int(video.get("bit_rate", 0))
 
-    return {
-        "codec":     video.get("codec_name"),
-        "profile":   video.get("profile"),
-        "pix_fmt":   video.get("pix_fmt"),
-        "size_mb":   size / 1024 / 1024,
-        "duration":  duration,
-        "bitrate_kbps":  bitrate // 1000,
-        "vbitrate_kbps": vbitrate // 1000,
-    }
+@dataclass
+class Stats:
+    codec: Optional[str]
+    profile: Optional[str]
+    pix_fmt: Optional[str]
+    size_mb: float
+    duration: float
+    bitrate_kbps: int
+    vbitrate_kbps: int
+    estimated_vbitrate: bool
 
-def main():
-    if len(sys.argv) < 3:
-        print("Usage: python analyze.py original.mkv converted.mkv")
-        sys.exit(1)
 
-    import shutil
-    ffprobe = shutil.which("ffprobe") or "ffprobe"
+def extract_stats(data: Dict[str, Any]) -> Stats:
+    """Pull the fields diagnostic needs out of ffprobe JSON.
 
-    orig = Path(sys.argv[1])
-    conv = Path(sys.argv[2])
+    Raises:
+        ValueError: if there is no video stream.
+    """
+    stream = video_stream(data)
+    if stream is None:
+        raise ValueError("no video stream found")
 
-    o = extract(probe(ffprobe, orig))
-    c = extract(probe(ffprobe, conv))
+    fmt = data.get("format") or {}
+    size = int(fmt.get("size") or 0)
+    duration = float(fmt.get("duration") or 0)
+    bitrate = int(fmt.get("bit_rate") or 0)
+    if bitrate == 0 and size > 0 and duration > 0:
+        bitrate = int(size * 8 / duration)
 
-    size_diff  = c["size_mb"] - o["size_mb"]
-    size_ratio = c["size_mb"] / o["size_mb"] * 100
+    vbitrate = int(stream.get("bit_rate") or 0)
+    estimated = False
+    if vbitrate == 0:
+        vbitrate = bitrate
+        estimated = vbitrate > 0
 
-    print(f"\n{'':20} {'ORIGINAL':>15} {'CONVERTED':>15}")
-    print(f"{'─'*52}")
-    print(f"{'Codec':20} {o['codec']:>15} {c['codec']:>15}")
-    print(f"{'Profile':20} {o['profile']:>15} {c['profile']:>15}")
-    print(f"{'Pixel fmt':20} {o['pix_fmt']:>15} {c['pix_fmt']:>15}")
-    print(f"{'Size (MB)':20} {o['size_mb']:>14.1f} {c['size_mb']:>14.1f}")
-    print(f"{'Total bitrate (kbps)':20} {o['bitrate_kbps']:>15} {c['bitrate_kbps']:>15}")
-    print(f"{'Video bitrate (kbps)':20} {o['vbitrate_kbps']:>15} {c['vbitrate_kbps']:>15}")
-    print(f"{'Duration (s)':20} {o['duration']:>15.1f} {c['duration']:>15.1f}")
-    print(f"{'─'*52}")
-    print(f"{'Size change':20} {size_diff:>+14.1f} MB  ({size_ratio:.1f}% of original)")
+    return Stats(
+        codec=stream.get("codec_name"),
+        profile=stream.get("profile"),
+        pix_fmt=stream.get("pix_fmt"),
+        size_mb=size / (1024 * 1024),
+        duration=duration,
+        bitrate_kbps=bitrate // 1000,
+        vbitrate_kbps=vbitrate // 1000,
+        estimated_vbitrate=estimated,
+    )
 
-    if size_ratio > 100:
-        overshoot = c["vbitrate_kbps"] - o["vbitrate_kbps"]
-        print(f"\n[!] Converted is LARGER by {abs(size_diff):.1f} MB")
-        print(f"    Video bitrate overshoot: +{overshoot} kbps")
-        print(f"\n    Suggested fix:")
-        crf_guess = 27 + round((c["vbitrate_kbps"] - o["vbitrate_kbps"]) / 100)
-        crf_guess = min(crf_guess, 35)
-        print(f"    → Try CRF {crf_guess} instead of 27")
-        print(f"    → Or the source was already well-compressed; consider skipping it")
+
+def suggest_crf(
+    current_crf: int, original_vbitrate: int, converted_vbitrate: int
+) -> Optional[int]:
+    """Suggest a higher CRF when the converted video needs more bitrate.
+
+    Roughly +6 CRF halves x265 bitrate, so the correction scales with
+    log2(converted / original). Returns None when no correction is needed
+    (or when bitrates are unknown).
+    """
+    if original_vbitrate <= 0 or converted_vbitrate <= original_vbitrate:
+        return None
+    overshoot = converted_vbitrate / original_vbitrate
+    delta = max(1, round(6 * math.log2(overshoot)))
+    return min(current_crf + delta, 51)
+
+
+def _value(value: Optional[object]) -> str:
+    return "?" if value is None else str(value)
+
+
+def format_size_change(diff_mb: float) -> str:
+    """Signed size delta, in KB for sub-megabyte changes."""
+    if abs(diff_mb) < 1.0:
+        return f"{diff_mb * 1024:+.0f} KB"
+    return f"{diff_mb:+.1f} MB"
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="diagnostic.py",
+        description="Compare original vs converted video stats.",
+    )
+    parser.add_argument("original", type=Path, help="original video file")
+    parser.add_argument("converted", type=Path, help="converted video file")
+    parser.add_argument(
+        "--crf",
+        type=int,
+        default=DEFAULT_CONFIG.crf,
+        help=f"CRF used for the converted file (default: {DEFAULT_CONFIG.crf})",
+    )
+    args = parser.parse_args(argv)
+
+    if not 0 <= args.crf <= 51:
+        parser.error("--crf must be between 0 and 51")
+
+    for label, path in (("original", args.original), ("converted", args.converted)):
+        if not path.is_file():
+            print(f"[ERROR] {label} not found: {path}", file=sys.stderr)
+            return 2
+
+    try:
+        ffprobe = find_ffprobe()
+        original = extract_stats(
+            probe_media(ffprobe, args.original, "-show_streams", "-show_format")
+        )
+        converted = extract_stats(
+            probe_media(ffprobe, args.converted, "-show_streams", "-show_format")
+        )
+    except (ToolError, ProbeError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    size_diff = converted.size_mb - original.size_mb
+    size_change = format_size_change(size_diff)
+    ratio = (converted.size_mb / original.size_mb * 100) if original.size_mb > 0 else None
+
+    print()
+    print(f"{'':22}{'ORIGINAL':>14}{'CONVERTED':>14}")
+    print("-" * 50)
+    print(f"{'Codec':22}{_value(original.codec):>14}{_value(converted.codec):>14}")
+    print(f"{'Profile':22}{_value(original.profile):>14}{_value(converted.profile):>14}")
+    print(f"{'Pixel fmt':22}{_value(original.pix_fmt):>14}{_value(converted.pix_fmt):>14}")
+    print(f"{'Size (MB)':22}{original.size_mb:>14.1f}{converted.size_mb:>14.1f}")
+    print(
+        f"{'Total bitrate (kbps)':22}"
+        f"{original.bitrate_kbps:>14}{converted.bitrate_kbps:>14}"
+    )
+    print(
+        f"{'Video bitrate (kbps)':22}"
+        f"{original.vbitrate_kbps:>14}{converted.vbitrate_kbps:>14}"
+    )
+    print(f"{'Duration (s)':22}{original.duration:>14.1f}{converted.duration:>14.1f}")
+    print("-" * 50)
+    if ratio is None:
+        print(f"{'Size change':22}{size_change:>14}")
+    else:
+        print(
+            f"{'Size change':22}{size_change:>14}  "
+            f"({ratio:.1f}% of original)"
+        )
+
+    if original.estimated_vbitrate or converted.estimated_vbitrate:
+        print("\n* Video bitrate was not exposed by ffprobe; total bitrate used instead.")
+
+    if converted.size_mb > original.size_mb:
+        print(f"\n[!] Converted file is LARGER by {size_change.lstrip('+')}")
+        suggestion = suggest_crf(
+            args.crf, original.vbitrate_kbps, converted.vbitrate_kbps
+        )
+        if suggestion is None:
+            print(
+                "    Video bitrate is not higher; the size difference likely comes "
+                "from audio or container overhead."
+            )
+        else:
+            print(
+                f"    Video bitrate: {original.vbitrate_kbps} -> "
+                f"{converted.vbitrate_kbps} kbps"
+            )
+            print(f"\n    Suggested fix (converted at CRF {args.crf}):")
+            print(f"    -> python convert.py --crf {suggestion} ...")
+            print("    -> Or the source was already well compressed; consider skipping it")
+
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

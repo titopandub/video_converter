@@ -1,273 +1,558 @@
 #!/usr/bin/env python3
-"""
-x265 batch converter - resumable, Windows-compatible, NVENC-aware
+"""Convert videos to x265 (HEVC) with ffmpeg.
+
+Batch mode scans a directory recursively and is resumable: every converted
+absolute path is appended to ``converted.log`` and skipped on later runs. The
+source file is replaced in place unless ``--keep-original`` is used, so treat
+batch conversion as destructive.
+
 Usage:
-  python convert.py                  # batch mode, scans ROOT_DIR
-  python convert.py video.mkv        # single file mode
-  python convert.py directory_path
+  python convert.py                     # batch mode, scans ROOT_DIR
+  python convert.py video.mkv           # single file
+  python convert.py directory_path      # batch mode on another directory
+  python convert.py --dry-run           # list what would be converted
 """
 
+from __future__ import annotations
+
 import argparse
-import json
+import os
 import subprocess
 import sys
 import time
-import shutil
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
 
-# --- CONFIG ---
-ROOT_DIR = Path(r"D:\East\Temporary")
-PROGRESS_LOG = Path("./converted.log")
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".wmv", ".flv"}
-
-USE_GPU = True
-KEEP_ORIGINAL = False
-
-CRF             = 35
-CQ              = 32
-PRESET_CPU      = "slow"
-PRESET_GPU      = "p5"
-PIX_FMT         = "yuv420p"
-PROFILE         = "main"
-LEVEL           = "5.1"
-COLOR_RANGE     = "tv"
-COLORSPACE      = "bt709"
-COLOR_TRC       = "bt709"
-COLOR_PRIMARIES = "bt709"
-AUDIO           = "copy"
-SLEEP_BETWEEN_FILES = 0
-# --------------
-
-def find_ffmpeg() -> str:
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg:
-        return ffmpeg
-    local = Path(__file__).parent / "ffmpeg.exe"
-    if local.exists():
-        return str(local)
-    raise FileNotFoundError("ffmpeg not found. Install via: winget install ffmpeg")
-
-def find_ffprobe() -> str:
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe:
-        return ffprobe
-    local = Path(__file__).parent / "ffprobe.exe"
-    if local.exists():
-        return str(local)
-    raise FileNotFoundError("ffprobe not found — it ships with ffmpeg, should be in the same folder")
-
-def has_nvidia() -> bool:
-    try:
-        result = subprocess.run(["nvidia-smi"], capture_output=True, timeout=5)
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
-
-def load_converted() -> set[str]:
-    if not PROGRESS_LOG.exists():
-        return set()
-    return set(PROGRESS_LOG.read_text(encoding="utf-8").splitlines())
-
-def mark_converted(path: Path):
-    with PROGRESS_LOG.open("a", encoding="utf-8") as f:
-        f.write(str(path.resolve()) + "\n")
-
-def get_video_codec(ffprobe: str, path: Path) -> str:
-    result = subprocess.run([
-        ffprobe, "-v", "quiet",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=codec_name",
-        "-print_format", "json",
-        str(path)
-    ], capture_output=True, text=True)
-    data = json.loads(result.stdout)
-    if "streams" not in data or len(data["streams"]) == 0:
-        raise ValueError(f"No video stream found in {path}")
-    return data["streams"][0]["codec_name"]  # "hevc", "h264", "mpeg2video", etc.
-
-def get_videos(root: Path, converted: set[str], ffprobe: str) -> list[Path]:
-    videos = []
-    for p in sorted(root.rglob("*")):
-        if p.suffix.lower() not in VIDEO_EXTENSIONS:
-            continue
-        if str(p.resolve()) in converted:
-            continue
-        if ".x265_tmp" in p.name:
-            continue
-        codec = get_video_codec(ffprobe, p)
-        if codec == "hevc":
-            print(f"[SKIP] Already x265: {p.name}")
-            continue
-        videos.append((p, codec))
-    return videos
-
-COLOR_FLAGS = [
-    "-color_range",     COLOR_RANGE,
-    "-colorspace",      COLORSPACE,
-    "-color_trc",       COLOR_TRC,
-    "-color_primaries", COLOR_PRIMARIES,
-]
+from media import (
+    ProbeError,
+    ToolError,
+    find_ffmpeg,
+    find_ffprobe,
+    has_nvenc,
+    has_nvidia,
+    video_codec,
+)
+from settings import DEFAULT_CONFIG, Config
 
 CUVID_DECODERS = {
-    "h264":       "h264_cuvid",
-    "hevc":       "hevc_cuvid",
+    "h264": "h264_cuvid",
+    "hevc": "hevc_cuvid",
     "mpeg2video": "mpeg2_cuvid",
-    "mpeg4":      "mpeg4_cuvid",
-    "vp9":        "vp9_cuvid",
-    "av1":        "av1_cuvid",
+    "mpeg4": "mpeg4_cuvid",
+    "vp9": "vp9_cuvid",
+    "av1": "av1_cuvid",
 }
 
-def build_cmd(ffmpeg: str, src: Path, tmp: Path, use_gpu: bool, src_codec: str = "h264") -> list[str]:
-    base = [ffmpeg, "-hide_banner", "-loglevel", "info"]
 
-    # Remove COLOR_FLAGS from GPU path, use vf filter instead
-    if use_gpu:
-        cuvid = CUVID_DECODERS.get(src_codec)
-        if cuvid:
-            base += [
-                "-hwaccel", "cuda",
-                "-hwaccel_output_format", "cuda",
-                "-c:v", cuvid,
-            ]
-        else:
-            base += ["-hwaccel", "cuda"]
+@dataclass(frozen=True)
+class Candidate:
+    """A source file that still needs conversion."""
 
-        encode = [
-            "-vf", "scale_cuda=w=iw:h=ih:format=nv12",   # ← handles format on GPU, replaces COLOR_FLAGS
-            # "-vf", "hwupload_cuda",
-            "-c:v", "hevc_nvenc",
-            "-rc", "vbr",
-            "-cq", str(CQ),
-            "-preset", PRESET_GPU,
-            "-profile:v", PROFILE,
-            "-level:v", LEVEL,
-            "-spatial_aq", "1",
-            "-aq-strength", "8",
-            "-tag:v", "hvc1",
-        ]
-    else:
-        encode = [
-            "-c:v", "libx265",
-            "-crf", str(CRF),
-            "-preset", PRESET_CPU,
-            "-profile:v", PROFILE,
-            "-pix_fmt", PIX_FMT,
-            "-level:v", LEVEL,
-            "-tag:v", "hvc1",
-        ]
+    path: Path
+    codec: str
 
-    base += ["-i", str(src)]
-    color = [] if use_gpu else COLOR_FLAGS
-    return base + encode + color + ["-c:a", AUDIO, "-c:s", "copy", "-y", str(tmp)]
 
-def convert(ffmpeg: str, src: Path, use_gpu: bool, src_codec: str = "h264") -> bool:
-    tmp = src.with_name(src.stem + ".x265_tmp" + src.suffix)
+@dataclass
+class ScanResult:
+    """Outcome of scanning one file or a directory tree."""
 
-    cmd = build_cmd(ffmpeg, src, tmp, use_gpu, src_codec)
-    print(f"\nCommand: {' '.join(cmd)}")
-    print(f"\n[CONVERTING] {src}")
-    result = subprocess.run(cmd)
+    candidates: List[Candidate] = field(default_factory=list)
+    skipped_logged: int = 0
+    skipped_hevc: List[Path] = field(default_factory=list)
+    errors: List[Tuple[Path, str]] = field(default_factory=list)
 
-    if result.returncode != 0:
-        print(f"[FAILED] {src} — cleaning up temp")
-        tmp.unlink(missing_ok=True)
+
+def normalize_path(path: Path) -> str:
+    """Key used in the resume log: absolute and case-normalized."""
+    return os.path.normcase(str(path.resolve()))
+
+
+def temp_path(src: Path) -> Path:
+    """Sibling temp file, so the final replace is a rename on the same volume."""
+    return src.with_name(f"{src.stem}.x265_tmp{src.suffix}")
+
+
+def load_converted(log_path: Path) -> Set[str]:
+    """Read resume entries; missing log means nothing has been converted yet."""
+    try:
+        text = log_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return set()
+    return {
+        os.path.normcase(line.strip()) for line in text.splitlines() if line.strip()
+    }
+
+
+def mark_converted(log_path: Path, path: Path) -> bool:
+    """Append ``path`` to the resume log. Returns False if already recorded."""
+    key = normalize_path(path)
+    if log_path.exists() and key in load_converted(log_path):
         return False
-
-    if KEEP_ORIGINAL:
-        backup = src.with_suffix(src.suffix + ".original")
-        src.rename(backup)
-        tmp.rename(src)
-        print(f"[DONE] {src}  (original → {backup.name})")
-    else:
-        tmp.replace(src)
-        print(f"[DONE] {src}")
-
-    mark_converted(src)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(key + "\n")
     return True
 
-def cleanup_temps(root: Path):
-    for tmp in root.rglob("*.x265_tmp*"):
+
+def build_command(
+    cfg: Config,
+    ffmpeg: str,
+    src: Path,
+    tmp: Path,
+    use_gpu: bool,
+    source_codec: str,
+) -> List[str]:
+    """Build the ffmpeg argument list for one conversion."""
+    color_flags = [
+        "-color_range",
+        cfg.color_range,
+        "-colorspace",
+        cfg.colorspace,
+        "-color_trc",
+        cfg.color_trc,
+        "-color_primaries",
+        cfg.color_primaries,
+    ]
+
+    command = [ffmpeg, "-hide_banner", "-loglevel", "info"]
+
+    if use_gpu:
+        cuvid = CUVID_DECODERS.get(source_codec)
+        if cuvid:
+            command += [
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_output_format",
+                "cuda",
+                "-c:v",
+                cuvid,
+            ]
+        else:
+            command += ["-hwaccel", "cuda"]
+
+        command += ["-i", str(src)]
+        command += [
+            "-vf",
+            f"scale_cuda=w=iw:h=ih:format={cfg.gpu_pix_fmt}",
+            "-c:v",
+            "hevc_nvenc",
+            "-rc",
+            "vbr",
+            "-cq",
+            str(cfg.cq),
+            "-preset",
+            cfg.preset_gpu,
+            "-profile:v",
+            cfg.profile,
+            "-level:v",
+            cfg.level,
+            "-aq-strength",
+            "8",
+            "-tag:v",
+            "hvc1",
+            *color_flags,
+        ]
+    else:
+        command += ["-i", str(src)]
+        command += [
+            "-c:v",
+            "libx265",
+            "-crf",
+            str(cfg.crf),
+            "-preset",
+            cfg.preset_cpu,
+            "-profile:v",
+            cfg.profile,
+            "-pix_fmt",
+            cfg.pix_fmt,
+            "-level:v",
+            cfg.level,
+            "-tag:v",
+            "hvc1",
+            *color_flags,
+        ]
+
+    command += [
+        "-c:a",
+        cfg.audio_codec,
+        "-c:s",
+        cfg.subtitle_codec,
+        "-y",
+        str(tmp),
+    ]
+    return command
+
+
+def _remove_temp(tmp: Path) -> None:
+    try:
         tmp.unlink(missing_ok=True)
-        print(f"[CLEANUP] Removed {tmp.name}")
+    except OSError as exc:
+        print(f"[WARN] Could not remove temp file {tmp}: {exc}", file=sys.stderr)
 
-def print_settings(encoder: str):
-    print(f"Encoder  : {encoder}")
-    print(f"Profile  : {PROFILE}, {PIX_FMT}, level {LEVEL}")
-    print(f"Color    : {COLORSPACE}, range={COLOR_RANGE}")
-    print(f"Quality  : CRF {CRF} (CPU) / CQ {CQ} (GPU)")
-    print(f"Original : {'kept as .original' if KEEP_ORIGINAL else 'overwritten in-place'}")
 
-def main():
-    global CQ, CRF, PRESET_GPU, PRESET_CPU, KEEP_ORIGINAL, USE_GPU
-    parser = argparse.ArgumentParser(description="Convert video(s) to x265")
-    parser.add_argument("target", nargs="?", help="File or directory (omit to use ROOT_DIR)")
-    parser.add_argument("--cq",         type=int, default=CQ,           help=f"GPU quality CQ (default: {CQ})")
-    parser.add_argument("--crf",        type=int, default=CRF,          help=f"CPU quality CRF (default: {CRF})")
-    parser.add_argument("--preset-gpu", default=PRESET_GPU,             help=f"NVENC preset (default: {PRESET_GPU})")
-    parser.add_argument("--preset-cpu", default=PRESET_CPU,             help=f"libx265 preset (default: {PRESET_CPU})")
-    parser.add_argument("--keep-original", action="store_true",         default=KEEP_ORIGINAL)
-    parser.add_argument("--no-gpu",     action="store_true",            help="Force CPU encoding")
-    args = parser.parse_args()
-
-    # Override config with CLI args
-    CQ            = args.cq
-    CRF           = args.crf
-    PRESET_GPU    = args.preset_gpu
-    PRESET_CPU    = args.preset_cpu
-    KEEP_ORIGINAL = args.keep_original
-    USE_GPU       = USE_GPU and not args.no_gpu
-
-    ffmpeg  = find_ffmpeg()
-    ffprobe = find_ffprobe()
-    gpu_available = has_nvidia() and USE_GPU
-    encoder = "hevc_nvenc (GPU)" if gpu_available else "libx265 (CPU)"
-    print_settings(encoder)
-
-    target = Path(args.target).resolve() if args.target else None
-
-    # --- Single file mode ---
-    if target and target.is_file():
-        if target.suffix.lower() not in VIDEO_EXTENSIONS:
-            print(f"[ERROR] Unsupported extension: {target.suffix}")
-            sys.exit(1)
-        converted = load_converted()
-        if str(target) in converted:
-            print(f"[SKIP] Already converted: {target}")
-            sys.exit(0)
-        try:
-            codec = get_video_codec(ffprobe, target)
-            print(f"Detected codec: {codec}")
-            convert(ffmpeg, target, gpu_available, codec)
-        except KeyboardInterrupt:
-            print("\n[STOPPED]")
-            for tmp in target.parent.glob("*.x265_tmp*"):
-                tmp.unlink(missing_ok=True)
+def _install_result(cfg: Config, src: Path, tmp: Path) -> None:
+    """Move the finished temp file into place, optionally keeping a backup."""
+    if not cfg.keep_original:
+        tmp.replace(src)
         return
 
-    # --- Batch mode ---
-    root = target if (target and target.is_dir()) else ROOT_DIR
-    if not root.exists():
-        print(f"[ERROR] Directory not found: {root}")
-        sys.exit(1)
+    backup = src.with_name(src.name + ".original")
+    if backup.exists():
+        raise FileExistsError(f"backup already exists: {backup}")
 
-    converted = load_converted()
-    videos = get_videos(root, converted, ffprobe)
-    total = len(videos)
-    print(f"Scanning : {root}")
-    print(f"Found    : {total} unconverted file(s)  ({len(converted)} already done)\n")
+    src.replace(backup)
+    try:
+        tmp.replace(src)
+    except OSError:
+        backup.replace(src)  # put the original back
+        raise
 
-    for i, (video, codec) in enumerate(videos, 1):
-        print(f"[{i}/{total}]", end=" ")
+
+def convert_one(
+    cfg: Config, ffmpeg: str, candidate: Candidate, use_gpu: bool
+) -> bool:
+    """Convert one file. Returns True on success and always cleans up temp files."""
+    src = candidate.path
+    tmp = temp_path(src)
+    command = build_command(cfg, ffmpeg, src, tmp, use_gpu, candidate.codec)
+
+    print(f"\nCommand: {' '.join(command)}")
+    print(f"\n[CONVERTING] {src}")
+
+    try:
+        result = subprocess.run(command)
+    except KeyboardInterrupt:
+        print("\n[STOPPED]")
+        _remove_temp(tmp)
+        raise
+    except OSError as exc:
+        print(f"[FAILED] {src} — could not run ffmpeg: {exc}", file=sys.stderr)
+        _remove_temp(tmp)
+        return False
+
+    if result.returncode != 0:
+        print(f"[FAILED] {src} (ffmpeg exited with {result.returncode})")
+        _remove_temp(tmp)
+        return False
+
+    try:
+        _install_result(cfg, src, tmp)
+    except OSError as exc:
+        print(f"[FAILED] {src} — could not replace source: {exc}", file=sys.stderr)
+        _remove_temp(tmp)
+        return False
+
+    if cfg.keep_original:
+        print(f"[DONE] {src}  (original -> {src.name}.original)")
+    else:
+        print(f"[DONE] {src}")
+
+    try:
+        mark_converted(cfg.progress_log, src)
+    except OSError as exc:
+        print(
+            f"[WARN] Converted, but could not update {cfg.progress_log}: {exc}",
+            file=sys.stderr,
+        )
+    return True
+
+
+def scan_paths(
+    paths: Iterable[Path],
+    cfg: Config,
+    converted: Set[str],
+    probe_codec: Callable[[Path], Optional[str]],
+) -> ScanResult:
+    """Classify paths into candidates, skips, and probe errors."""
+    result = ScanResult()
+    for path in paths:
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in cfg.video_extensions:
+            continue
+        if ".x265_tmp" in path.name:
+            continue
+        if normalize_path(path) in converted:
+            result.skipped_logged += 1
+            continue
+
         try:
-            convert(ffmpeg, video, gpu_available, codec)
-            if SLEEP_BETWEEN_FILES > 0:
-                time.sleep(SLEEP_BETWEEN_FILES)
-        except KeyboardInterrupt:
-            print("\n\n[STOPPED] Cleaning up partial temp files...")
-            cleanup_temps(root)
-            sys.exit(0)
+            codec = probe_codec(path)
+        except ProbeError as exc:
+            result.errors.append((path, str(exc)))
+            continue
 
-    print("\n\nAll done!")
+        if not codec:
+            result.errors.append((path, "no video stream found"))
+        elif codec == "hevc":
+            result.skipped_hevc.append(path)
+        else:
+            result.candidates.append(Candidate(path, codec))
+    return result
+
+
+def find_temp_files(root: Path) -> List[Path]:
+    """Stale temp files left behind by a crash or forced shutdown."""
+    return sorted(path for path in root.rglob("*.x265_tmp*") if path.is_file())
+
+
+def clean_temps(root: Path) -> int:
+    """Delete stale temp files under ``root``. Returns a process exit code."""
+    if not root.exists():
+        print(f"[ERROR] Directory not found: {root}", file=sys.stderr)
+        return 2
+
+    removed = 0
+    for tmp in find_temp_files(root):
+        try:
+            tmp.unlink()
+        except OSError as exc:
+            print(f"[WARN] Could not remove {tmp}: {exc}", file=sys.stderr)
+            continue
+        removed += 1
+        print(f"[CLEANUP] Removed {tmp}")
+    print(f"[CLEANUP] {removed} temp file(s) removed")
+    return 0
+
+
+def resolve_encoder(cfg: Config, ffmpeg: str) -> Tuple[bool, str]:
+    """Decide between NVENC and libx265, falling back to CPU when GPU is unusable."""
+    if not cfg.use_gpu:
+        return False, "libx265 (CPU) - forced by --no-gpu"
+    if not has_nvidia():
+        return False, "libx265 (CPU) - no NVIDIA GPU detected"
+    if not has_nvenc(ffmpeg):
+        return False, "libx265 (CPU) - this ffmpeg build has no hevc_nvenc"
+    return True, "hevc_nvenc (GPU)"
+
+
+def print_settings(
+    cfg: Config, encoder: str, target: Optional[Path], dry_run: bool
+) -> None:
+    print(f"Encoder   : {encoder}")
+    print(f"Quality   : CRF {cfg.crf} (CPU) / CQ {cfg.cq} (GPU)")
+    print(f"Presets   : {cfg.preset_cpu} (CPU) / {cfg.preset_gpu} (GPU)")
+    print(
+        f"Profile   : {cfg.profile}, level {cfg.level}, "
+        f"{cfg.pix_fmt} (CPU) / {cfg.gpu_pix_fmt} (GPU)"
+    )
+    print(f"Color     : {cfg.colorspace}, range={cfg.color_range}")
+    print(
+        "Original  : "
+        + ("kept as *.original" if cfg.keep_original else "overwritten in-place")
+    )
+    print(f"Resume log: {cfg.progress_log}")
+    print(f"Target    : {target or cfg.root_dir}")
+    if dry_run:
+        print("Mode      : DRY RUN (nothing will be converted)")
+
+
+def build_config(args: argparse.Namespace) -> Config:
+    overrides = {
+        "cq": args.cq,
+        "crf": args.crf,
+        "preset_gpu": args.preset_gpu,
+        "preset_cpu": args.preset_cpu,
+        "use_gpu": DEFAULT_CONFIG.use_gpu and not args.no_gpu,
+        "keep_original": DEFAULT_CONFIG.keep_original or args.keep_original,
+    }
+    if args.log:
+        overrides["progress_log"] = args.log.expanduser().resolve()
+    return replace(DEFAULT_CONFIG, **overrides)
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="convert.py",
+        description="Convert videos to x265 (HEVC). Batch mode is resumable.",
+        epilog="The source file is overwritten unless --keep-original is given.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="video file or directory (default: ROOT_DIR from settings.py)",
+    )
+    parser.add_argument(
+        "--crf",
+        type=int,
+        default=DEFAULT_CONFIG.crf,
+        help=f"libx265 quality (default: {DEFAULT_CONFIG.crf})",
+    )
+    parser.add_argument(
+        "--cq",
+        type=int,
+        default=DEFAULT_CONFIG.cq,
+        help=f"NVENC quality (default: {DEFAULT_CONFIG.cq})",
+    )
+    parser.add_argument(
+        "--preset-cpu",
+        default=DEFAULT_CONFIG.preset_cpu,
+        help=f"libx265 preset (default: {DEFAULT_CONFIG.preset_cpu})",
+    )
+    parser.add_argument(
+        "--preset-gpu",
+        default=DEFAULT_CONFIG.preset_gpu,
+        help=f"NVENC preset (default: {DEFAULT_CONFIG.preset_gpu})",
+    )
+    parser.add_argument(
+        "--keep-original",
+        action="store_true",
+        help="rename the original to <name>.original instead of overwriting it",
+    )
+    parser.add_argument(
+        "--no-gpu",
+        action="store_true",
+        help="force CPU encoding even when NVENC is available",
+    )
+    parser.add_argument(
+        "--log",
+        type=Path,
+        help=f"resume log path (default: {DEFAULT_CONFIG.progress_log})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="scan and list files without converting anything",
+    )
+    parser.add_argument(
+        "--clean-temps",
+        action="store_true",
+        help="delete stale *.x265_tmp* files under the target and exit",
+    )
+    args = parser.parse_args(argv)
+
+    for flag in ("crf", "cq"):
+        value = getattr(args, flag)
+        if not 0 <= value <= 51:
+            parser.error(f"--{flag} must be between 0 and 51")
+    return args
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    cfg = build_config(args)
+
+    target: Optional[Path] = None
+    if args.target:
+        target = Path(args.target).expanduser().resolve()
+        if not target.exists():
+            print(f"[ERROR] Not found: {target}", file=sys.stderr)
+            return 2
+
+    if args.clean_temps:
+        if target is None:
+            cleanup_root = cfg.root_dir
+        elif target.is_file():
+            cleanup_root = target.parent
+        else:
+            cleanup_root = target
+        return clean_temps(cleanup_root)
+
+    try:
+        ffmpeg = find_ffmpeg()
+        ffprobe = find_ffprobe()
+    except ToolError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
+    use_gpu, encoder = resolve_encoder(cfg, ffmpeg)
+    print_settings(cfg, encoder, target, args.dry_run)
+
+    try:
+        converted = load_converted(cfg.progress_log)
+    except OSError as exc:
+        print(
+            f"[ERROR] Could not read resume log {cfg.progress_log}: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+
+    def probe(path: Path) -> Optional[str]:
+        return video_codec(ffprobe, path)
+
+    # --- Single file mode ---
+    if target is not None and target.is_file():
+        if target.suffix.lower() not in cfg.video_extensions:
+            print(f"[ERROR] Unsupported extension: {target.suffix}", file=sys.stderr)
+            return 2
+
+        result = scan_paths([target], cfg, converted, probe)
+        for path, message in result.errors:
+            print(f"[ERROR] {path}: {message}", file=sys.stderr)
+        if result.errors:
+            return 1
+        if not result.candidates:
+            print("[SKIP] Already converted" if result.skipped_logged else "[SKIP] Already x265")
+            return 0
+
+        candidate = result.candidates[0]
+        if args.dry_run:
+            print(f"[DRY RUN] Would convert: {candidate.path} ({candidate.codec})")
+            return 0
+        return 0 if convert_one(cfg, ffmpeg, candidate, use_gpu) else 1
+
+    # --- Batch mode ---
+    root = target if target is not None else cfg.root_dir
+    if not root.is_dir():
+        print(f"[ERROR] Not a directory: {root}", file=sys.stderr)
+        return 2
+
+    stale = find_temp_files(root)
+    if stale:
+        print(
+            f"[WARN] {len(stale)} stale temp file(s) under {root}; "
+            "rerun with --clean-temps to remove them",
+            file=sys.stderr,
+        )
+
+    result = scan_paths(sorted(root.rglob("*")), cfg, converted, probe)
+    for path in result.skipped_hevc:
+        print(f"[SKIP] Already x265: {path.name}")
+    for path, message in result.errors:
+        print(f"[WARN] {path}: {message}", file=sys.stderr)
+
+    total = len(result.candidates)
+    print(f"Scanning : {root}")
+    print(
+        f"Found    : {total} unconverted file(s)  "
+        f"({result.skipped_logged} already logged, "
+        f"{len(result.skipped_hevc)} already x265)\n"
+    )
+
+    if args.dry_run:
+        for candidate in result.candidates:
+            print(f"[DRY RUN] Would convert: {candidate.path} ({candidate.codec})")
+        return 0
+
+    if not result.candidates:
+        print("Nothing to convert.")
+        return 1 if result.errors else 0
+
+    converted_count = 0
+    failed = 0
+    try:
+        for index, candidate in enumerate(result.candidates, 1):
+            print(f"[{index}/{total}]", end=" ")
+            if convert_one(cfg, ffmpeg, candidate, use_gpu):
+                converted_count += 1
+            else:
+                failed += 1
+            if cfg.sleep_between_files > 0:
+                time.sleep(cfg.sleep_between_files)
+    except KeyboardInterrupt:
+        print("\n[STOPPED] Interrupted; current temp file removed.")
+        return 130
+
+    skipped = total - converted_count - failed
+    print(f"\nSummary: {converted_count} converted, {failed} failed, {skipped} skipped")
+    if result.errors:
+        print(f"[WARN] {len(result.errors)} file(s) could not be probed", file=sys.stderr)
+    return 1 if failed or result.errors else 0
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,65 +1,81 @@
 # Video Converter
 
-Batch video transcoder to x265 (HEVC) for space-efficient archiving. Supports CPU (libx265) and GPU (NVENC) encoding.
+Batch video transcoder to x265 (HEVC) for space-efficient archiving, with CPU
+(libx265) and NVIDIA GPU (NVENC) encoding.
+
+The source file is **replaced in place unless you pass `--keep-original`**.
+Run `--dry-run` first.
 
 ## Setup
 
-1. Install [ffmpeg](https://ffmpeg.org/download.html) (includes ffprobe). Either:
-   - Add ffmpeg to your system PATH, or
-   - Drop `ffmpeg.exe` and `ffprobe.exe` into this folder
+1. Python 3 (standard library only — no `pip install`).
+2. ffmpeg + ffprobe on `PATH`, or as `ffmpeg.exe` / `ffprobe.exe` in this folder.
+3. Optional: NVIDIA GPU with NVENC for much faster encodes.
 
-2. **(Optional)** NVIDIA GPU + NVENC drivers for GPU-accelerated encoding
-
-No pip install needed — Python 3 stdlib only.
-
-## Usage
+## Quick start
 
 ```powershell
-# Batch convert everything under D:\East\Temporary (default root)
-python convert.py
-
-# Convert a single file
-python convert.py video.mkv
-
-# Convert a specific directory
-python convert.py D:\Videos
-
-# Force CPU encoding (even if GPU is available)
-python convert.py --no-gpu
-
-# Adjust quality
-python convert.py --crf 30 --cq 28
-
-# Keep original files (renames to *.original instead of overwriting)
-python convert.py --keep-original
+python convert.py --dry-run          # list what would be converted
+python convert.py                    # convert everything under D:\East\Temporary
+python convert.py D:\Videos          # a different directory
+python convert.py movie.mkv          # one file
 ```
 
-Conversions are resumable — successfully converted files are logged to `converted.log` and skipped on re-runs.
+## Options
+
+| Flag | Effect |
+|---|---|
+| `--dry-run` | Scan and print candidates only; writes nothing. |
+| `--no-gpu` | Force CPU encoding with libx265. |
+| `--keep-original` | Rename the source to `<name>.original` instead of overwriting. |
+| `--crf N` | libx265 quality (lower = better/larger). Default 35. |
+| `--cq N` | NVENC quality (lower = better/larger). Default 32. |
+| `--preset-cpu NAME` | libx265 preset. Default `slow`. |
+| `--preset-gpu NAME` | NVENC preset. Default `p5`. |
+| `--log PATH` | Resume log location. Default `converted.log` next to the scripts. |
+| `--clean-temps` | Delete stale `*.x265_tmp*` files and exit. |
+
+## How it works
+
+- Files are scanned recursively, skipping `hevc` sources, temp files, and
+  entries already present in the resume log.
+- Conversions write `<stem>.x265_tmp<suffix>` next to the source, then rename
+  it into place, so a crash never leaves a half-written destination.
+- Successfully converted paths are appended to `converted.log`; re-running
+  skips them.
+- GPU encoding requires both an NVIDIA driver and an ffmpeg build with
+  `hevc_nvenc`; otherwise the tool falls back to CPU with a printed reason.
+- Exit codes: `0` success, `1` conversion/probe failures, `2` usage or
+  environment errors, `130` interrupted.
 
 ## Other tools
 
 ```powershell
-# Compare original vs converted stats
-python diagnostic.py original.mkv converted.mkv
+# Compare original vs converted stats; suggests a CRF correction if larger
+python diagnostic.py original.mkv converted.mkv --crf 35
 
-# Inspect an x265 file and suggest a matching ffmpeg command
-python probe.py video.mkv
+# Inspect a stream and print a matching ffmpeg command
+python probe.py file.mkv --crf 35
 ```
 
 ## Configuration
 
-Edit the config block at the top of `convert.py`:
+Edit `DEFAULT_CONFIG` in [settings.py](settings.py):
 
 | Setting | Default | Description |
 |---|---|---|
-| `ROOT_DIR` | `D:\East\Temporary` | Source directory for batch mode |
-| `CRF` | 35 | CPU quality (lower = better, larger) |
-| `CQ` | 32 | GPU quality (lower = better, larger) |
-| `PRESET_CPU` | `slow` | libx265 preset |
-| `PRESET_GPU` | `p5` | NVENC preset |
+| `root_dir` | `D:\East\Temporary` | Source directory for batch mode |
+| `crf` / `cq` | 35 / 32 | CPU / GPU quality |
+| `preset_cpu` / `preset_gpu` | `slow` / `p5` | Encoder presets |
+| `profile` / `level` | `main` / `5.1` | HEVC profile and level |
+| `audio_codec` / `subtitle_codec` | `copy` | Stream copy for audio/subs |
+| `progress_log` | `<repo>\converted.log` | Resume log |
 
-## Notes
+## Tests
 
-- By default, the **original file is overwritten** with the x265 version. Use `--keep-original` to preserve the source.
-- Already-x265 files are automatically skipped.
-- Temp files (`.x265_tmp.*`) are cleaned up on completion or interrupt.
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Tests cover command construction, scanning/resume logic, encoder selection,
+diagnostics, and probing. They do not need ffmpeg.

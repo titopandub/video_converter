@@ -1,2 +1,5 @@
 converted.log
 *.x265_tmp*
+__pycache__/
+.venv/
+.tmp-tests/
