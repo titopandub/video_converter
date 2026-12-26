@@ -63,6 +63,11 @@ D:\East\Temporary (43 files: 30 already logged, 13 already x265).
   Otherwise it falls back to libx265 with a printed reason. Both paths pass
   the same color metadata flags; the GPU path uses `scale_cuda` for pixel
   format conversion instead of `-pix_fmt`.
+- **GPU color tags:** 8-bit video with missing or already-target tags gets
+  `setparams` before `scale_cuda`; otherwise ffmpeg inserts a software scaler
+  that cannot read GPU frames. `setparams` relabels without converting pixels,
+  so full-range, 10-bit, and BT.601/BT.2020 sources are deliberately excluded
+  and may still fail on the GPU path.
 - **Exit codes:** `0` success/no work, `1` conversion or probe failures,
   `2` bad usage/missing target/missing ffmpeg, `130` interrupted.
 - **`--dry-run` writes nothing**, including the resume and failure logs.

@@ -54,5 +54,16 @@ class VideoCodecTests(unittest.TestCase):
             self.assertIsNone(media.video_codec("ffprobe", Path("in.mkv")))
 
 
+class VideoColorTests(unittest.TestCase):
+    def test_returns_the_first_stream(self):
+        stream = {"pix_fmt": "yuv420p", "color_range": "tv"}
+        with mock.patch("media.probe_media", return_value={"streams": [stream]}):
+            self.assertEqual(media.video_color("ffprobe", Path("in.mkv")), stream)
+
+    def test_returns_empty_without_streams(self):
+        with mock.patch("media.probe_media", return_value={}):
+            self.assertEqual(media.video_color("ffprobe", Path("in.mkv")), {})
+
+
 if __name__ == "__main__":
     unittest.main()

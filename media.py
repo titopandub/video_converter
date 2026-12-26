@@ -111,6 +111,16 @@ def video_codec(ffprobe: str, path: Path) -> Optional[str]:
     return streams[0].get("codec_name")
 
 
+def video_color(ffprobe: str, path: Path) -> Dict[str, Any]:
+    """Return the first video stream's pixel format and color tags."""
+    entries = "pix_fmt,color_range,color_space,color_transfer,color_primaries"
+    data = probe_media(
+        ffprobe, path, "-select_streams", "v:0", "-show_entries", f"stream={entries}"
+    )
+    streams = data.get("streams") or []
+    return streams[0] if streams else {}
+
+
 def has_nvidia() -> bool:
     """True when ``nvidia-smi`` exists and reports success."""
     try:

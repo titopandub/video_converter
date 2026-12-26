@@ -60,6 +60,17 @@ class BuildCommandTests(unittest.TestCase):
         # Color metadata must be passed on the GPU path too.
         self.assertIn("-color_primaries", command)
 
+    def test_gpu_retag_labels_frames_before_scale_cuda(self):
+        command = convert.build_command(
+            self.cfg, "ffmpeg", self.src, self.tmp, True, "h264", retag=True
+        )
+
+        self.assertEqual(
+            command[command.index("-vf") + 1],
+            "setparams=range=tv:colorspace=bt709:color_trc=bt709:"
+            "color_primaries=bt709,scale_cuda=w=iw:h=ih:format=nv12",
+        )
+
     def test_unknown_source_codec_falls_back_to_generic_hwaccel(self):
         command = self.build(True, codec="wmv3")
 
@@ -77,6 +88,53 @@ class BuildCommandTests(unittest.TestCase):
         self.assertEqual(cpu[cpu.index("-preset") + 1], "medium")
         self.assertEqual(gpu[gpu.index("-cq") + 1], "28")
         self.assertEqual(gpu[gpu.index("-preset") + 1], "p7")
+
+
+class NeedsNoColorConversionTests(unittest.TestCase):
+    def check(self, **stream):
+        return convert.needs_no_color_conversion(
+            make_cfg(), {"pix_fmt": "yuv420p", **stream}
+        )
+
+    def test_untagged_8_bit_video_can_be_retagged(self):
+        self.assertTrue(self.check())
+        self.assertTrue(self.check(color_range="unknown", color_space="unknown"))
+
+    def test_matching_tags_can_be_retagged(self):
+        self.assertTrue(self.check(color_range="tv", color_space="bt709"))
+
+    def test_full_range_is_left_alone(self):
+        self.assertFalse(self.check(color_range="pc"))
+        self.assertFalse(self.check(pix_fmt="yuvj420p"))
+
+    def test_10_bit_is_left_alone(self):
+        self.assertFalse(self.check(pix_fmt="yuv420p10le"))
+
+    def test_other_color_standards_are_left_alone(self):
+        self.assertFalse(self.check(color_space="smpte170m"))
+        self.assertFalse(self.check(color_transfer="smpte2084"))
+        self.assertFalse(self.check(color_primaries="bt2020"))
+
+
+class RetagWiringTests(unittest.TestCase):
+    def convert_with(self, stream, use_gpu=True):
+        candidate = convert.Candidate(Path("in.mkv"), "h264")
+        with mock.patch("convert.video_color", side_effect=stream) as probe:
+            result = convert.with_retag(make_cfg(), "ffprobe", candidate, use_gpu)
+        return result.retag, probe.called
+
+    def test_normal_gpu_file_is_retagged(self):
+        self.assertEqual(
+            self.convert_with([{"pix_fmt": "yuv420p"}]), (True, True)
+        )
+
+    def test_cpu_file_is_not_probed_or_retagged(self):
+        self.assertEqual(
+            self.convert_with([{"pix_fmt": "yuv420p"}], use_gpu=False), (False, False)
+        )
+
+    def test_probe_error_keeps_the_original_command(self):
+        self.assertEqual(self.convert_with(ProbeError("gone")), (False, True))
 
 
 class ScanTests(unittest.TestCase):
@@ -199,7 +257,7 @@ class FailureLogTests(unittest.TestCase):
     def fake_ffmpeg(self, script):
         """Replace the ffmpeg command; the script sees src and tmp as argv."""
 
-        def build(cfg, ffmpeg, src, tmp, use_gpu, codec):
+        def build(cfg, ffmpeg, src, tmp, *_):
             return [sys.executable, "-c", script, str(src), str(tmp)]
 
         return mock.patch("convert.build_command", build)

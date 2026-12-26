@@ -22,7 +22,7 @@ import sys
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from media import (
     ProbeError,
@@ -32,6 +32,7 @@ from media import (
     has_nvenc,
     has_nvidia,
     video_codec,
+    video_color,
 )
 from settings import DEFAULT_CONFIG, Config
 
@@ -55,6 +56,7 @@ class Candidate:
 
     path: Path
     codec: str
+    retag: bool = False  # label GPU frames with the target color tags
 
 
 @dataclass
@@ -143,6 +145,39 @@ def run_ffmpeg(command: Sequence[str]) -> Tuple[int, List[str]]:
     return returncode, error_lines(tail)
 
 
+def needs_no_color_conversion(cfg: Config, stream: Dict[str, Any]) -> bool:
+    """True for 8-bit video whose color tags are missing or already the target.
+
+    Only these can be relabelled safely: ``setparams`` changes the tags, not the
+    pixels, so full-range or BT.601/BT.2020 video would get wrong colors.
+    """
+    if stream.get("pix_fmt") != "yuv420p":
+        return False
+    targets = {
+        "color_range": cfg.color_range,
+        "color_space": cfg.colorspace,
+        "color_transfer": cfg.color_trc,
+        "color_primaries": cfg.color_primaries,
+    }
+    return all(
+        stream.get(key) in (None, "unknown", target)
+        for key, target in targets.items()
+    )
+
+
+def with_retag(
+    cfg: Config, ffprobe: str, candidate: Candidate, use_gpu: bool
+) -> Candidate:
+    """Mark GPU candidates whose frames can be relabelled without conversion."""
+    if not use_gpu:
+        return candidate
+    try:
+        stream = video_color(ffprobe, candidate.path)
+    except ProbeError:
+        return candidate
+    return replace(candidate, retag=needs_no_color_conversion(cfg, stream))
+
+
 def build_command(
     cfg: Config,
     ffmpeg: str,
@@ -150,6 +185,7 @@ def build_command(
     tmp: Path,
     use_gpu: bool,
     source_codec: str,
+    retag: bool = False,
 ) -> List[str]:
     """Build the ffmpeg argument list for one conversion."""
     color_flags = [
@@ -179,10 +215,20 @@ def build_command(
         else:
             command += ["-hwaccel", "cuda"]
 
+        video_filter = f"scale_cuda=w=iw:h=ih:format={cfg.gpu_pix_fmt}"
+        if retag:
+            # Without matching tags, color_flags make ffmpeg insert a software
+            # scaler after scale_cuda, which cannot read GPU frames.
+            video_filter = (
+                f"setparams=range={cfg.color_range}:colorspace={cfg.colorspace}"
+                f":color_trc={cfg.color_trc}:color_primaries={cfg.color_primaries},"
+                + video_filter
+            )
+
         command += ["-i", str(src)]
         command += [
             "-vf",
-            f"scale_cuda=w=iw:h=ih:format={cfg.gpu_pix_fmt}",
+            video_filter,
             "-c:v",
             "hevc_nvenc",
             "-rc",
@@ -263,7 +309,9 @@ def convert_one(
     """Convert one file. Returns True on success and always cleans up temp files."""
     src = candidate.path
     tmp = temp_path(src)
-    command = build_command(cfg, ffmpeg, src, tmp, use_gpu, candidate.codec)
+    command = build_command(
+        cfg, ffmpeg, src, tmp, use_gpu, candidate.codec, candidate.retag
+    )
 
     print(f"\nCommand: {' '.join(command)}")
     print(f"\n[CONVERTING] {src}")
@@ -556,6 +604,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.dry_run:
             print(f"[DRY RUN] Would convert: {candidate.path} ({candidate.codec})")
             return 0
+        candidate = with_retag(cfg, ffprobe, candidate, use_gpu)
         return 0 if convert_one(cfg, ffmpeg, candidate, use_gpu) else 1
 
     # --- Batch mode ---
@@ -604,6 +653,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         for index, candidate in enumerate(result.candidates, 1):
             print(f"[{index}/{total}]", end=" ")
+            candidate = with_retag(cfg, ffprobe, candidate, use_gpu)
             if convert_one(cfg, ffmpeg, candidate, use_gpu):
                 converted_count += 1
             else:
