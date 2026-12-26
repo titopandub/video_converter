@@ -43,6 +43,9 @@ python convert.py movie.mkv          # one file
   it into place, so a crash never leaves a half-written destination.
 - Successfully converted paths are appended to `converted.log`; re-running
   skips them.
+- Failures (ffmpeg, probing, or replacing the source) are appended to
+  `failed.log` with the time, reason, and ffmpeg's last output lines. The batch
+  summary lists the failed files. They are retried on the next run.
 - GPU encoding requires both an NVIDIA driver and an ffmpeg build with
   `hevc_nvenc`; otherwise the tool falls back to CPU with a printed reason.
 - Exit codes: `0` success, `1` conversion/probe failures, `2` usage or
@@ -70,6 +73,7 @@ Edit `DEFAULT_CONFIG` in [settings.py](settings.py):
 | `profile` / `level` | `main` / `5.1` | HEVC profile and level |
 | `audio_codec` / `subtitle_codec` | `copy` | Stream copy for audio/subs |
 | `progress_log` | `<repo>\converted.log` | Resume log |
+| `failure_log` | `<repo>\failed.log` | Failure details |
 
 ## Tests
 

@@ -40,6 +40,7 @@ D:\East\Temporary (43 files: 30 already logged, 13 already x265).
 | `media.py` | Shared ffmpeg/ffprobe discovery, JSON probing, NVENC detection. |
 | `tests/` | Stdlib `unittest` suite for the pure logic. |
 | `converted.log` | Resume log; generated at runtime, gitignored and untracked. |
+| `failed.log` | Failure details (time, reason, ffmpeg's last lines); append-only, gitignored. |
 
 ## Invariants
 
@@ -50,6 +51,10 @@ D:\East\Temporary (43 files: 30 already logged, 13 already x265).
   successful replace. The default path is `converted.log` **next to the
   scripts**, not the current working directory; override with `--log`.
   Re-runs skip logged files even if their extension still looks convertible.
+- **Failure log:** ffmpeg, probe, and replace failures are appended to
+  `failed.log` next to the scripts (`failure_log` in `settings.py`; `--log` does
+  not move it). It is never read back, so failed files are retried. ffmpeg's
+  stderr is piped and echoed live by `run_ffmpeg`. Log write errors only warn.
 - **Temp files:** conversions write `<stem>.x265_tmp<suffix>` in the same
   directory (so the final step is a rename), and remove it on failure or
   interrupt. `--clean-temps` only deletes files matching `*.x265_tmp*`.
@@ -60,7 +65,7 @@ D:\East\Temporary (43 files: 30 already logged, 13 already x265).
   format conversion instead of `-pix_fmt`.
 - **Exit codes:** `0` success/no work, `1` conversion or probe failures,
   `2` bad usage/missing target/missing ffmpeg, `130` interrupted.
-- **`--dry-run` writes nothing**, including the resume log.
+- **`--dry-run` writes nothing**, including the resume and failure logs.
 
 ## Gotchas
 

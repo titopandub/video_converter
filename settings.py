@@ -23,6 +23,7 @@ class Config:
 
     root_dir: Path = Path(r"D:\East\Temporary")
     progress_log: Path = SCRIPT_DIR / "converted.log"
+    failure_log: Path = SCRIPT_DIR / "failed.log"
     video_extensions: frozenset[str] = VIDEO_EXTENSIONS
 
     use_gpu: bool = True

@@ -44,6 +44,10 @@ CUVID_DECODERS = {
     "av1": "av1_cuvid",
 }
 
+STDERR_TAIL_BYTES = 64 * 1024
+FAILURE_LOG_LINES = 20
+PROGRESS_PREFIXES = ("frame=", "size=")
+
 
 @dataclass(frozen=True)
 class Candidate:
@@ -93,6 +97,50 @@ def mark_converted(log_path: Path, path: Path) -> bool:
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(key + "\n")
     return True
+
+
+def log_failure(
+    log_path: Path, path: Path, reason: str, details: Sequence[str] = ()
+) -> None:
+    """Append one failure record. Never raises: a batch must outlive its log."""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    lines = [f"[{stamp}] {path}", f"  reason: {reason}"]
+    lines += [f"  ffmpeg: {line}" for line in details]
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write("\n".join(lines) + "\n\n")
+    except OSError as exc:
+        print(f"[WARN] Could not update {log_path}: {exc}", file=sys.stderr)
+
+
+def error_lines(stderr_tail: bytes) -> List[str]:
+    """Last meaningful ffmpeg lines, without blank lines and progress updates."""
+    lines = [
+        line.strip()
+        for line in stderr_tail.decode("utf-8", errors="replace").splitlines()
+    ]
+    return [
+        line for line in lines if line and not line.startswith(PROGRESS_PREFIXES)
+    ][-FAILURE_LOG_LINES:]
+
+
+def run_ffmpeg(command: Sequence[str]) -> Tuple[int, List[str]]:
+    """Run ffmpeg, echoing stderr live. Returns the exit code and error lines."""
+    tail = b""
+    sys.stderr.flush()
+    with subprocess.Popen(command, stderr=subprocess.PIPE) as process:
+        try:
+            # read1 returns whatever is available, so progress stays live.
+            while chunk := process.stderr.read1(4096):
+                sys.stderr.buffer.write(chunk)
+                sys.stderr.buffer.flush()
+                tail = (tail + chunk)[-STDERR_TAIL_BYTES:]
+            returncode = process.wait()
+        except BaseException:
+            process.kill()  # release the temp file before the caller removes it
+            raise
+    return returncode, error_lines(tail)
 
 
 def build_command(
@@ -221,18 +269,22 @@ def convert_one(
     print(f"\n[CONVERTING] {src}")
 
     try:
-        result = subprocess.run(command)
+        returncode, details = run_ffmpeg(command)
     except KeyboardInterrupt:
         print("\n[STOPPED]")
         _remove_temp(tmp)
         raise
     except OSError as exc:
         print(f"[FAILED] {src} — could not run ffmpeg: {exc}", file=sys.stderr)
+        log_failure(cfg.failure_log, src, f"could not run ffmpeg: {exc}")
         _remove_temp(tmp)
         return False
 
-    if result.returncode != 0:
-        print(f"[FAILED] {src} (ffmpeg exited with {result.returncode})")
+    if returncode != 0:
+        print(f"[FAILED] {src} (ffmpeg exited with {returncode})")
+        log_failure(
+            cfg.failure_log, src, f"ffmpeg exited with {returncode}", details
+        )
         _remove_temp(tmp)
         return False
 
@@ -240,6 +292,7 @@ def convert_one(
         _install_result(cfg, src, tmp)
     except OSError as exc:
         print(f"[FAILED] {src} — could not replace source: {exc}", file=sys.stderr)
+        log_failure(cfg.failure_log, src, f"could not replace source: {exc}")
         _remove_temp(tmp)
         return False
 
@@ -327,6 +380,16 @@ def resolve_encoder(cfg: Config, ffmpeg: str) -> Tuple[bool, str]:
     return True, "hevc_nvenc (GPU)"
 
 
+def print_failures(cfg: Config, failed: Sequence[Path]) -> None:
+    """List failed files at the end of a batch and point to the details."""
+    if not failed:
+        return
+    print("Failed files:")
+    for path in failed:
+        print(f"  {path}")
+    print(f"Details: {cfg.failure_log}")
+
+
 def print_settings(
     cfg: Config, encoder: str, target: Optional[Path], dry_run: bool
 ) -> None:
@@ -343,6 +406,7 @@ def print_settings(
         + ("kept as *.original" if cfg.keep_original else "overwritten in-place")
     )
     print(f"Resume log: {cfg.progress_log}")
+    print(f"Fail log  : {cfg.failure_log}")
     print(f"Target    : {target or cfg.root_dir}")
     if dry_run:
         print("Mode      : DRY RUN (nothing will be converted)")
@@ -480,6 +544,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = scan_paths([target], cfg, converted, probe)
         for path, message in result.errors:
             print(f"[ERROR] {path}: {message}", file=sys.stderr)
+            if not args.dry_run:
+                log_failure(cfg.failure_log, path, message)
         if result.errors:
             return 1
         if not result.candidates:
@@ -511,6 +577,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[SKIP] Already x265: {path.name}")
     for path, message in result.errors:
         print(f"[WARN] {path}: {message}", file=sys.stderr)
+        if not args.dry_run:
+            log_failure(cfg.failure_log, path, message)
 
     total = len(result.candidates)
     print(f"Scanning : {root}")
@@ -525,29 +593,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[DRY RUN] Would convert: {candidate.path} ({candidate.codec})")
         return 0
 
+    unprobed = [path for path, _ in result.errors]
     if not result.candidates:
         print("Nothing to convert.")
+        print_failures(cfg, unprobed)
         return 1 if result.errors else 0
 
     converted_count = 0
-    failed = 0
+    failed: List[Path] = []
     try:
         for index, candidate in enumerate(result.candidates, 1):
             print(f"[{index}/{total}]", end=" ")
             if convert_one(cfg, ffmpeg, candidate, use_gpu):
                 converted_count += 1
             else:
-                failed += 1
+                failed.append(candidate.path)
             if cfg.sleep_between_files > 0:
                 time.sleep(cfg.sleep_between_files)
     except KeyboardInterrupt:
         print("\n[STOPPED] Interrupted; current temp file removed.")
+        print_failures(cfg, unprobed + failed)
         return 130
 
-    skipped = total - converted_count - failed
-    print(f"\nSummary: {converted_count} converted, {failed} failed, {skipped} skipped")
+    print(f"\nSummary: {converted_count} converted, {len(failed)} failed")
     if result.errors:
         print(f"[WARN] {len(result.errors)} file(s) could not be probed", file=sys.stderr)
+    print_failures(cfg, unprobed + failed)
     return 1 if failed or result.errors else 0
 
 

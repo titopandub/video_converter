@@ -1,4 +1,7 @@
+import io
+import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -171,11 +174,192 @@ class ResumeLogTests(unittest.TestCase):
         self.assertEqual(convert.load_converted(self.log), {convert.normalize_path(video)})
 
 
+class FailureLogTests(unittest.TestCase):
+    """Runs a real child process standing in for ffmpeg."""
+
+    def setUp(self):
+        self._tmp = workspace_temp_dir()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.videos = self.root / "videos"
+        self.videos.mkdir()
+        self.cfg = make_cfg(
+            root_dir=self.videos,
+            progress_log=self.root / "converted.log",
+            failure_log=self.root / "failed.log",
+        )
+        self.stdout = io.StringIO()
+        self.stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+
+    def video(self, name):
+        path = self.videos / name
+        path.write_bytes(b"source")
+        return path
+
+    def fake_ffmpeg(self, script):
+        """Replace the ffmpeg command; the script sees src and tmp as argv."""
+
+        def build(cfg, ffmpeg, src, tmp, use_gpu, codec):
+            return [sys.executable, "-c", script, str(src), str(tmp)]
+
+        return mock.patch("convert.build_command", build)
+
+    def convert(self, src, script):
+        with self.fake_ffmpeg(script), redirect_stdout(
+            self.stdout
+        ), redirect_stderr(self.stderr):
+            return convert.convert_one(
+                self.cfg, "ffmpeg", convert.Candidate(src, "h264"), False
+            )
+
+    def run_main(self, script, *argv, probe=lambda ffprobe, path: "h264"):
+        with self.fake_ffmpeg(script), mock.patch(
+            "convert.DEFAULT_CONFIG", self.cfg
+        ), mock.patch("convert.find_ffmpeg", return_value="ffmpeg"), mock.patch(
+            "convert.find_ffprobe", return_value="ffprobe"
+        ), mock.patch("convert.video_codec", probe), redirect_stdout(
+            self.stdout
+        ), redirect_stderr(self.stderr):
+            return convert.main(["--no-gpu", *argv])
+
+    def log_text(self):
+        return self.cfg.failure_log.read_text(encoding="utf-8")
+
+    def stderr_text(self):
+        self.stderr.flush()
+        return self.stderr.buffer.getvalue().decode("utf-8")
+
+    FAIL = (
+        "import sys; sys.stderr.write('frame=1 fps=9\\rframe=2 fps=9\\r"
+        "Invalid data found\\n'); sys.exit(3)"
+    )
+    SUCCEED = "import sys; open(sys.argv[2], 'wb').write(b'converted')"
+
+    def test_ffmpeg_failure_records_path_exit_code_and_error_lines(self):
+        src = self.video("bad.mkv")
+
+        self.assertFalse(self.convert(src, self.FAIL))
+
+        text = self.log_text()
+        self.assertIn(str(src), text)
+        self.assertIn("ffmpeg exited with 3", text)
+        self.assertIn("Invalid data found", text)
+        self.assertNotIn("frame=", text)
+        self.assertEqual(src.read_bytes(), b"source")
+        self.assertFalse(self.cfg.progress_log.exists())
+
+    def test_only_the_last_error_lines_are_kept(self):
+        script = (
+            "import sys\nfor i in range(100): print(f'line {i};', file=sys.stderr)\n"
+            "sys.exit(1)"
+        )
+
+        self.convert(self.video("bad.mkv"), script)
+
+        self.assertIn("line 99;", self.log_text())
+        self.assertNotIn("line 5;", self.log_text())
+
+    def test_ffmpeg_output_still_reaches_the_terminal(self):
+        self.convert(self.video("bad.mkv"), self.FAIL)
+
+        self.assertIn("frame=1 fps=9\rframe=2 fps=9\r", self.stderr_text())
+
+    def test_failures_are_appended(self):
+        self.convert(self.video("one.mkv"), self.FAIL)
+        self.convert(self.video("two.mkv"), self.FAIL)
+
+        self.assertIn("one.mkv", self.log_text())
+        self.assertIn("two.mkv", self.log_text())
+
+    def test_success_does_not_create_a_failure_log(self):
+        src = self.video("good.mkv")
+
+        self.assertTrue(self.convert(src, self.SUCCEED))
+
+        self.assertEqual(src.read_bytes(), b"converted")
+        self.assertFalse(self.cfg.failure_log.exists())
+
+    def test_replace_failure_is_recorded(self):
+        src = self.video("good.mkv")
+        self.cfg = replace(self.cfg, keep_original=True)
+        (self.videos / "good.mkv.original").write_bytes(b"older backup")
+
+        self.assertFalse(self.convert(src, self.SUCCEED))
+
+        self.assertIn("backup already exists", self.log_text())
+
+    def test_unstartable_ffmpeg_is_recorded(self):
+        src = self.video("good.mkv")
+        missing = [str(self.root / "no-such-ffmpeg.exe")]
+
+        with mock.patch("convert.build_command", return_value=missing), redirect_stdout(
+            self.stdout
+        ), redirect_stderr(self.stderr):
+            ok = convert.convert_one(
+                self.cfg, "ffmpeg", convert.Candidate(src, "h264"), False
+            )
+
+        self.assertFalse(ok)
+        self.assertIn("could not run ffmpeg", self.log_text())
+
+    def test_unwritable_failure_log_only_warns(self):
+        self.cfg = replace(self.cfg, failure_log=self.videos)  # a directory
+
+        self.assertFalse(self.convert(self.video("bad.mkv"), self.FAIL))
+
+        self.assertIn("[WARN]", self.stderr_text())
+
+    def test_summary_lists_failed_files_and_log_location(self):
+        bad = self.video("bad.mkv")
+        good = self.video("good.mkv")
+        script = (
+            "import sys\nif 'bad' in sys.argv[1]: sys.exit(1)\n" + self.SUCCEED
+        )
+
+        self.assertEqual(self.run_main(script), 1)
+
+        summary = self.stdout.getvalue().split("Summary:")[1]
+        self.assertIn("1 converted, 1 failed", summary)
+        self.assertIn(str(bad), summary)
+        self.assertNotIn(str(good), summary)
+        self.assertIn(str(self.cfg.failure_log), summary)
+
+    def test_probe_failures_are_recorded_and_listed(self):
+        bad = self.video("bad.mkv")
+
+        def probe(ffprobe, path):
+            raise ProbeError("broken header")
+
+        self.assertEqual(self.run_main(self.SUCCEED, probe=probe), 1)
+
+        self.assertIn(str(bad), self.log_text())
+        self.assertIn("broken header", self.log_text())
+        listed = self.stdout.getvalue().split("Failed files")[1]
+        self.assertIn(str(bad), listed)
+
+    def test_single_file_probe_failure_is_recorded(self):
+        bad = self.video("bad.mkv")
+
+        code = self.run_main(self.SUCCEED, str(bad), probe=lambda *_: None)
+
+        self.assertEqual(code, 1)
+        self.assertIn("no video stream found", self.log_text())
+
+    def test_dry_run_writes_no_failure_log(self):
+        bad = self.video("bad.mkv")
+
+        self.run_main(self.SUCCEED, "--dry-run", probe=lambda *_: None)
+        self.run_main(self.SUCCEED, "--dry-run", str(bad), probe=lambda *_: None)
+
+        self.assertFalse(self.cfg.failure_log.exists())
+
+
 class ConfigTests(unittest.TestCase):
     def test_default_log_lives_next_to_the_scripts(self):
         repo_root = Path(convert.__file__).resolve().parent
 
         self.assertEqual(DEFAULT_CONFIG.progress_log, repo_root / "converted.log")
+        self.assertEqual(DEFAULT_CONFIG.failure_log, repo_root / "failed.log")
 
     def test_config_is_immutable(self):
         with self.assertRaises(Exception):
