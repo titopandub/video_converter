@@ -45,6 +45,12 @@ CUVID_DECODERS = {
     "av1": "av1_cuvid",
 }
 
+# H.264 bitstream values for limited-range BT.709.
+H264_BT709_TAGS = (
+    "h264_metadata=video_full_range_flag=0:colour_primaries=1"
+    ":transfer_characteristics=1:matrix_coefficients=1"
+)
+
 STDERR_TAIL_BYTES = 64 * 1024
 FAILURE_LOG_LINES = 20
 PROGRESS_PREFIXES = ("frame=", "size=")
@@ -214,6 +220,14 @@ def build_command(
             ]
         else:
             command += ["-hwaccel", "cuda"]
+
+        target_is_bt709 = cfg.color_range == "tv" and (
+            cfg.colorspace == cfg.color_trc == cfg.color_primaries == "bt709"
+        )
+        if retag and source_codec == "h264" and target_is_bt709:
+            # Tags that change mid-file make ffmpeg rebuild the filter graph,
+            # which fails on GPU frames. Make them constant before decoding.
+            command += ["-bsf:v", H264_BT709_TAGS]
 
         video_filter = f"scale_cuda=w=iw:h=ih:format={cfg.gpu_pix_fmt}"
         if retag:

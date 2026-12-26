@@ -67,7 +67,10 @@ D:\East\Temporary (43 files: 30 already logged, 13 already x265).
   `setparams` before `scale_cuda`; otherwise ffmpeg inserts a software scaler
   that cannot read GPU frames. `setparams` relabels without converting pixels,
   so full-range, 10-bit, and BT.601/BT.2020 sources are deliberately excluded
-  and may still fail on the GPU path.
+  and may still fail on the GPU path. H.264 also gets an input `h264_metadata`
+  filter, because some files switch from untagged to BT.709 after ~30 s and the
+  filter rebuild fails the same way. Test GPU changes past that point: short
+  clips do not show it. Only the tags at the start of a file are probed.
 - **Exit codes:** `0` success/no work, `1` conversion or probe failures,
   `2` bad usage/missing target/missing ffmpeg, `130` interrupted.
 - **`--dry-run` writes nothing**, including the resume and failure logs.

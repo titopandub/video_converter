@@ -71,6 +71,31 @@ class BuildCommandTests(unittest.TestCase):
             "color_primaries=bt709,scale_cuda=w=iw:h=ih:format=nv12",
         )
 
+    def retag_input_options(self, codec="h264", retag=True, **overrides):
+        command = convert.build_command(
+            make_cfg(**overrides), "ffmpeg", self.src, self.tmp, True, codec, retag
+        )
+        return command[: command.index("-i")]
+
+    def test_gpu_retag_fixes_h264_tags_before_decoding(self):
+        # Tags that change mid-file would otherwise rebuild the filter graph.
+        options = self.retag_input_options()
+
+        self.assertEqual(
+            options[options.index("-bsf:v") + 1],
+            "h264_metadata=video_full_range_flag=0:colour_primaries=1"
+            ":transfer_characteristics=1:matrix_coefficients=1",
+        )
+
+    def test_h264_tags_are_untouched_without_retag(self):
+        self.assertNotIn("-bsf:v", self.retag_input_options(retag=False))
+
+    def test_h264_filter_is_not_used_for_other_codecs(self):
+        self.assertNotIn("-bsf:v", self.retag_input_options(codec="vp9"))
+
+    def test_h264_filter_is_not_used_for_other_target_colors(self):
+        self.assertNotIn("-bsf:v", self.retag_input_options(colorspace="bt2020nc"))
+
     def test_unknown_source_codec_falls_back_to_generic_hwaccel(self):
         command = self.build(True, codec="wmv3")
 
